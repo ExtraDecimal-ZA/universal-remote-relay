@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 APP = Path(__file__).resolve().parents[1] / "app"
 sys.path.insert(0, str(APP))
@@ -144,6 +145,31 @@ class AppleTVControllerTest(unittest.IsolatedAsyncioTestCase):
         controller = controller or self.controller
         await controller.start_pairing()
         await controller.finish_pairing("1234")
+
+    async def test_forwarding_is_rejected_during_pairing(self):
+        await self.pair_controller()
+        await self.controller.start_pairing()
+        with self.assertRaisesRegex(AppleTVRelayError, "Finish or cancel"):
+            await self.controller.send_key("DPAD_UP")
+        self.assertEqual(self.connection.remote_control.actions, [])
+
+    async def test_command_timeout_disconnects_without_retry(self):
+        await self.pair_controller()
+        stalled = AsyncMock(side_effect=lambda: None)
+
+        async def wait_forever():
+            await asyncio.Event().wait()
+
+        stalled.side_effect = wait_forever
+        self.connection.remote_control.up = stalled
+        with (
+            patch("apple_tv.COMMAND_TIMEOUT", 0.01),
+            self.assertRaisesRegex(AppleTVRelayError, "timed out"),
+        ):
+            await self.controller.send_key("DPAD_UP")
+        stalled.assert_awaited_once()
+        self.assertTrue(self.connection.closed)
+        self.assertFalse(self.controller.status()["connected"])
 
     async def test_pairing_pin_is_saved_once(self):
         await self.controller.start_pairing()

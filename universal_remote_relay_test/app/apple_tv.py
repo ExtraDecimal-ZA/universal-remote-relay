@@ -17,6 +17,7 @@ from target_store import SavedTarget
 LOG = logging.getLogger("universal_remote_relay")
 TARGET = Path("/data/target.json")
 DATA_DIR = Path("/data/apple_tv")
+COMMAND_TIMEOUT = 10
 
 COMMAND_MAP = {
     "DPAD_UP": "up",
@@ -89,8 +90,7 @@ class AppleTVController:
         self._connection = None
         self._connection_identifier: str | None = None
         self._state = AppleTVState()
-        self._pairing_lock = asyncio.Lock()
-        self._command_lock = asyncio.Lock()
+        self._operation_lock = asyncio.Lock()
 
     async def initialize(self) -> None:
         """Load persistent credentials once without scanning the network."""
@@ -143,7 +143,7 @@ class AppleTVController:
     async def start_pairing(self) -> None:
         """Ask the selected Apple TV to display a Companion pairing PIN."""
         await self.initialize()
-        async with self._pairing_lock:
+        async with self._operation_lock:
             if self._pairing is not None:
                 raise AppleTVRelayError("Apple TV pairing is already in progress.")
             await self._disconnect()
@@ -192,7 +192,7 @@ class AppleTVController:
         """Finish Companion pairing and persist credentials under /data."""
         if not isinstance(pin, str) or len(pin) != 4 or not pin.isdigit():
             raise ValueError("Apple TV PIN must contain exactly four digits.")
-        async with self._pairing_lock:
+        async with self._operation_lock:
             pairing = self._pairing
             if pairing is None:
                 raise AppleTVRelayError("Start Apple TV pairing first.")
@@ -238,7 +238,7 @@ class AppleTVController:
                 self._pairing_target = None
 
     async def cancel_pairing(self) -> None:
-        async with self._pairing_lock:
+        async with self._operation_lock:
             if self._pairing is not None:
                 await self._pairing.close()
                 self._pairing = None
@@ -259,7 +259,9 @@ class AppleTVController:
         if action is None:
             raise AppleTVRelayError(f"Unsupported remote button: {key.strip().upper()}")
         await self.initialize()
-        async with self._command_lock:
+        async with self._operation_lock:
+            if self._pairing is not None:
+                raise AppleTVRelayError("Finish or cancel Apple TV pairing first.")
             target = load_apple_target(self.target_path)
             if not self._is_paired_target(target):
                 raise AppleTVRelayError(
@@ -295,7 +297,7 @@ class AppleTVController:
                     )
                     method = getattr(interface, resolved_action)
                     command_started = True
-                    await method()
+                    await asyncio.wait_for(method(), timeout=COMMAND_TIMEOUT)
                     self._state = replace(
                         self._state,
                         state="command_sent",
@@ -306,6 +308,15 @@ class AppleTVController:
                     return resolved_action
                 except AppleTVRelayError:
                     raise
+                except TimeoutError as error:
+                    await self._disconnect()
+                    self._state = replace(
+                        self._state,
+                        state="error",
+                        connected=False,
+                        message="Apple TV command timed out; outcome may be uncertain.",
+                    )
+                    raise AppleTVRelayError(self._state.message) from error
                 except Exception as error:
                     await self._disconnect()
                     if action == "play_pause" and command_started:
